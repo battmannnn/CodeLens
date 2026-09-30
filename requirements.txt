@@ -1,0 +1,10 @@
+tree-sitter
+tree-sitter-python
+sentence-transformers
+qdrant-client
+langchain
+langchain-community
+langchain-text-splitters
+streamlit
+python-dotenv
+gitpython
