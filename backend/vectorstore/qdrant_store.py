@@ -1,5 +1,13 @@
 from qdrant_client import QdrantClient
-from qdrant_client.models import Distance, VectorParams,PointStruct
+from qdrant_client.models import (
+    Distance,
+    VectorParams,
+    PointStruct,
+    Filter,
+    FieldCondition,
+    MatchValue,
+    FilterSelector,
+)
 
 
 class CodeVectorStore:
@@ -10,19 +18,21 @@ class CodeVectorStore:
         vector_size: int = 384,
     ):
         self.collection_name = collection_name
-
-        self.client = QdrantClient(
-            path=".qdrant"
-        )
+        self.client = QdrantClient(path=".qdrant")
 
         self._create_collection(vector_size)
 
     def _create_collection(self, vector_size: int):
+
         collections = self.client.get_collections().collections
 
-        existing_names = [collection.name for collection in collections]
+        existing_names = [
+            collection.name
+            for collection in collections
+        ]
 
         if self.collection_name not in existing_names:
+
             self.client.create_collection(
                 collection_name=self.collection_name,
                 vectors_config=VectorParams(
@@ -30,22 +40,80 @@ class CodeVectorStore:
                     distance=Distance.COSINE,
                 ),
             )
-    def add_vector(self, vector, payload, point_id):
-     self.client.upsert(
-        collection_name=self.collection_name,
-        points=[
-            PointStruct(
-                id=point_id,
-                vector=vector,
-                payload=payload,
-            )
-        ],
-    )
-    def search(self, query_vector, limit=5):
-     results = self.client.query_points(
-        collection_name=self.collection_name,
-        query=query_vector,
-        limit=limit,
-    )
 
-     return results.points
+    def delete_repository(self, repo_id: str):
+        """
+        Delete all vectors belonging to a repository.
+        Used before re-indexing the repository.
+        """
+
+        self.client.delete(
+            collection_name=self.collection_name,
+            points_selector=FilterSelector(
+                filter=Filter(
+                    must=[
+                        FieldCondition(
+                            key="repo_id",
+                            match=MatchValue(
+                                value=repo_id
+                            ),
+                        )
+                    ]
+                )
+            ),
+        )
+
+    def add_vector(
+        self,
+        vector,
+        payload,
+        point_id,
+    ):
+
+        self.client.upsert(
+            collection_name=self.collection_name,
+            points=[
+                PointStruct(
+                    id=point_id,
+                    vector=vector,
+                    payload=payload,
+                )
+            ],
+        )
+
+    def search(
+        self,
+        query_vector,
+        limit=5,
+        repo_id=None,
+    ):
+        """
+        Search for relevant code chunks.
+
+        If repo_id is provided, only chunks belonging
+        to that repository are searched.
+        """
+
+        query_filter = None
+
+        if repo_id:
+
+            query_filter = Filter(
+                must=[
+                    FieldCondition(
+                        key="repo_id",
+                        match=MatchValue(
+                            value=repo_id
+                        ),
+                    )
+                ]
+            )
+
+        results = self.client.query_points(
+            collection_name=self.collection_name,
+            query=query_vector,
+            query_filter=query_filter,
+            limit=limit,
+        )
+
+        return results.points
