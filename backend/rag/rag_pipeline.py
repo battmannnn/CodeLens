@@ -1,17 +1,15 @@
-from backend.embeddings.embedding_model import CodeEmbeddingModel
 from backend.llm.ollama_llm import CodeLensLLM
 from backend.parser.code_analysis import analyze_python_code
 from backend.parser.repository_metadata import analyze_repository
 from backend.rag.context_builder import build_context, build_prompt
 from backend.rag.query_router import classify_query
-from backend.vectorstore.qdrant_store import CodeVectorStore
+from backend.retrieval.hybrid_retriever import HybridRetriever
 
 
 class RAGPipeline:
 
     def __init__(self):
-        self.embedding_model = CodeEmbeddingModel()
-        self.vector_store = CodeVectorStore()
+        self.hybrid_retriever = HybridRetriever()
         self.llm = CodeLensLLM()
         self.last_context = ""
 
@@ -103,6 +101,52 @@ class RAGPipeline:
 
         return "This repository question could not be classified."
 
+    def _add_deterministic_analysis(
+        self,
+        context: str,
+        vector_results: list[dict],
+    ) -> str:
+        """
+        Add deterministic Python code analysis to
+        the retrieved semantic evidence.
+        """
+
+        analysis_parts = []
+
+        for result in vector_results:
+
+            if result.get("language") != "python":
+                continue
+
+            findings = analyze_python_code(
+                result.get("content", "")
+            )
+
+            if not findings:
+                continue
+
+            analysis_parts.append(
+                f"""
+File: {result.get("file")}
+Entity: {result.get("entity_name")}
+
+Deterministic Code Analysis:
+{chr(10).join(findings)}
+"""
+            )
+
+        if analysis_parts:
+
+            context += (
+                "\n\n===== DETERMINISTIC ANALYSIS =====\n"
+            )
+
+            context += "\n".join(
+                analysis_parts
+            )
+
+        return context
+
     def ask(
         self,
         question: str,
@@ -138,7 +182,7 @@ class RAGPipeline:
             return answer
 
         # ---------------------------------------------------------
-        # Semantic RAG questions
+        # Semantic / hybrid RAG questions
         # ---------------------------------------------------------
 
         if not repo_id:
@@ -147,52 +191,59 @@ class RAGPipeline:
                 "repository questions."
             )
 
-        query_vector = self.embedding_model.embed(question)
+        # ---------------------------------------------------------
+        # Hybrid retrieval
+        # ---------------------------------------------------------
 
-        results = self.vector_store.search(
-            query_vector=query_vector,
-            limit=limit,
-            repo_id=repo_id,
+        retrieval_results = (
+            self.hybrid_retriever.retrieve(
+                question=question,
+                repo_id=repo_id,
+            )
         )
 
-        context = build_context(results)
+        vector_results = retrieval_results.get(
+            "vector_results",
+            [],
+        )
 
-        analysis_parts = []
+        # ---------------------------------------------------------
+        # Build combined evidence context
+        # ---------------------------------------------------------
 
-        for result in results:
-            payload = result.payload
+        context = build_context(
+            retrieval_results
+        )
 
-            if payload.get("language") == "python":
+        # ---------------------------------------------------------
+        # Add deterministic code analysis
+        # ---------------------------------------------------------
 
-                findings = analyze_python_code(
-                    payload.get("content", "")
-                )
-
-                if findings:
-
-                    analysis_parts.append(
-                        f"""
-File: {payload.get("file")}
-Entity: {payload.get("entity_name")}
-
-Deterministic Code Analysis:
-{chr(10).join(findings)}
-"""
-                    )
-
-        if analysis_parts:
-
-            context += (
-                "\n\n===== DETERMINISTIC ANALYSIS =====\n"
-            )
-
-            context += "\n".join(analysis_parts)
+        context = self._add_deterministic_analysis(
+            context=context,
+            vector_results=vector_results,
+        )
 
         self.last_context = context
+
+        # ---------------------------------------------------------
+        # Build evidence-grounded prompt
+        # ---------------------------------------------------------
 
         prompt = build_prompt(
             question=question,
             context=context,
         )
 
+        # ---------------------------------------------------------
+        # Generate final answer
+        # ---------------------------------------------------------
+
         return self.llm.generate(prompt)
+
+    def close(self):
+        """
+        Close external resources.
+        """
+
+        self.hybrid_retriever.close()

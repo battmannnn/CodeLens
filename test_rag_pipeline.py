@@ -3,9 +3,16 @@ from backend.rag.rag_pipeline import RAGPipeline
 
 pipeline = RAGPipeline()
 
-question = "How does the user authentication work?"
+question = "What does login call?"
 
-answer = pipeline.ask(question)
+repo_id = "test-codelens-repository"
+repo_path = "data/github_repo"
+
+answer = pipeline.ask(
+    question=question,
+    repo_id=repo_id,
+    repo_path=repo_path,
+)
 
 print("===== RETRIEVED CONTEXT =====")
 print(pipeline.last_context)
@@ -15,3 +22,5 @@ print(question)
 
 print("\n===== ANSWER =====")
 print(answer)
+
+pipeline.close()

@@ -1,10 +1,41 @@
+import hashlib
+
 from backend.ingestion.repository_loader import load_repository
 from backend.parser.chunk_builder import build_chunks
 from backend.embeddings.chunk_embeddings import ChunkEmbeddingGenerator
 from backend.vectorstore.qdrant_store import CodeVectorStore
 
 
-def index_repository(repo_path: str, repo_id: str):
+def generate_point_id(
+    repo_id: str,
+    chunk,
+) -> int:
+    """
+    Generate a deterministic Qdrant point ID
+    based on repository and chunk location.
+    """
+
+    raw_id = (
+        f"{repo_id}:"
+        f"{chunk.file}:"
+        f"{chunk.entity_type}:"
+        f"{chunk.entity_name}:"
+        f"{chunk.start_line}:"
+        f"{chunk.end_line}"
+    )
+
+    hash_value = hashlib.sha256(
+        raw_id.encode("utf-8")
+    ).hexdigest()
+
+    # Qdrant accepts unsigned integer IDs.
+    return int(hash_value[:16], 16)
+
+
+def index_repository(
+    repo_path: str,
+    repo_id: str,
+):
     """
     Index all supported source files in a repository.
 
@@ -21,10 +52,14 @@ def index_repository(repo_path: str, repo_id: str):
 
     files = load_repository(repo_path)
 
-    print(f"Found {len(files)} supported files.")
+    print(
+        f"Found {len(files)} supported files."
+    )
 
     if not files:
-        print("No supported source files found.")
+        print(
+            "No supported source files found."
+        )
         return 0
 
     # ---------------------------------------------------------
@@ -35,32 +70,48 @@ def index_repository(repo_path: str, repo_id: str):
 
     for file_path in files:
 
-        chunks = build_chunks(
-            str(file_path)
-        )
+        try:
+            chunks = build_chunks(
+                str(file_path)
+            )
 
-        all_chunks.extend(chunks)
+            all_chunks.extend(chunks)
+
+        except Exception as error:
+            print(
+                f"Skipping file: {file_path}"
+            )
+            print(
+                f"Reason: {error}"
+            )
 
     print(
         f"Created {len(all_chunks)} code chunks."
     )
 
     if not all_chunks:
-        print("No code chunks created.")
+        print(
+            "No code chunks created."
+        )
         return 0
 
     # ---------------------------------------------------------
     # 3. Generate embeddings
     # ---------------------------------------------------------
 
-    embedding_generator = ChunkEmbeddingGenerator()
+    embedding_generator = (
+        ChunkEmbeddingGenerator()
+    )
 
-    embedded_chunks = embedding_generator.generate(
-        all_chunks
+    embedded_chunks = (
+        embedding_generator.generate(
+            all_chunks
+        )
     )
 
     print(
-        f"Generated {len(embedded_chunks)} embeddings."
+        f"Generated "
+        f"{len(embedded_chunks)} embeddings."
     )
 
     # ---------------------------------------------------------
@@ -70,12 +121,12 @@ def index_repository(repo_path: str, repo_id: str):
     vector_store = CodeVectorStore()
 
     # ---------------------------------------------------------
-    # 5. Remove previous vectors for this repository
+    # 5. Remove previous vectors
     # ---------------------------------------------------------
 
     print(
-        f"Removing previous vectors for repository: "
-        f"{repo_id}"
+        f"Removing previous vectors for "
+        f"repository: {repo_id}"
     )
 
     vector_store.delete_repository(
@@ -83,13 +134,12 @@ def index_repository(repo_path: str, repo_id: str):
     )
 
     # ---------------------------------------------------------
-    # 6. Store new vectors
+    # 6. Store vectors
     # ---------------------------------------------------------
 
-    for index, item in enumerate(
-        embedded_chunks,
-        start=1,
-    ):
+    stored_count = 0
+
+    for item in embedded_chunks:
 
         chunk = item["chunk"]
 
@@ -104,18 +154,26 @@ def index_repository(repo_path: str, repo_id: str):
             "end_line": chunk.end_line,
         }
 
+        point_id = generate_point_id(
+            repo_id=repo_id,
+            chunk=chunk,
+        )
+
         vector_store.add_vector(
             vector=item["vector"],
             payload=payload,
-            point_id=index,
+            point_id=point_id,
         )
 
+        stored_count += 1
+
     print(
-        f"Stored {len(embedded_chunks)} vectors in Qdrant."
+        f"Stored {stored_count} vectors "
+        f"in Qdrant."
     )
 
     print(
         "Repository indexing complete!\n"
     )
 
-    return len(embedded_chunks)
+    return stored_count
