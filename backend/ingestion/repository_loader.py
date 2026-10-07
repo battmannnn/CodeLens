@@ -3,6 +3,15 @@ from pathlib import Path
 
 SUPPORTED_EXTENSIONS = {
     ".py",
+    ".java",
+    ".js",
+    ".jsx",
+    ".ts",
+    ".tsx",
+    ".c",
+    ".cpp",
+    ".cc",
+    ".cxx",
 }
 
 

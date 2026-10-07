@@ -1,7 +1,7 @@
 from pathlib import Path
 
 from backend.parser.chunks import CodeChunk
-from backend.parser.python_parser import parse_python_file
+from backend.parser.languages.python_parser import parse_python_file
 
 
 def build_chunks(file_path: str) -> list[CodeChunk]:

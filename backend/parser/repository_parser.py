@@ -1,10 +1,14 @@
 from backend.ingestion.repository_loader import load_repository
-from backend.parser.python_parser import parse_python_file
+from backend.parser.parser_factory import ParserFactory
 
 
 def parse_repository(repo_path: str) -> list[dict]:
     """
-    Parse all supported files in a repository.
+    Parse all supported files using the appropriate
+    language parser.
+
+    Files whose language parser has not been implemented
+    yet are skipped.
     """
 
     files = load_repository(repo_path)
@@ -12,7 +16,22 @@ def parse_repository(repo_path: str) -> list[dict]:
     parsed_files = []
 
     for file_path in files:
-        result = parse_python_file(str(file_path))
-        parsed_files.append(result)
+
+        try:
+            parser = ParserFactory.get_parser(
+                str(file_path)
+            )
+
+            result = parser.parse_file(
+                str(file_path)
+            )
+
+            parsed_files.append(result)
+
+        except ValueError as error:
+            print(
+                f"Skipping unsupported parser: "
+                f"{file_path} — {error}"
+            )
 
     return parsed_files
