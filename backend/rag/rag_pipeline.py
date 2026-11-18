@@ -1,8 +1,10 @@
+
 from backend.llm.ollama_llm import CodeLensLLM
 from backend.parser.code_analysis import analyze_python_code
 from backend.parser.repository_metadata import analyze_repository
 from backend.rag.context_builder import build_context, build_prompt
 from backend.rag.query_router import classify_query
+from backend.rag.evidence_verifier import EvidenceVerifier
 from backend.retrieval.hybrid_retriever import HybridRetriever
 
 
@@ -12,16 +14,13 @@ class RAGPipeline:
         self.hybrid_retriever = HybridRetriever()
         self.llm = CodeLensLLM()
         self.last_context = ""
+        self.last_verification = {}
 
     def _answer_metadata_query(
         self,
         question_type: str,
         repo_path: str,
     ) -> str:
-        """
-        Answer repository inventory questions using
-        deterministic AST-based metadata.
-        """
 
         metadata = analyze_repository(repo_path)
 
@@ -74,9 +73,7 @@ class RAGPipeline:
             ]
 
             for index, file_path in enumerate(items, start=1):
-                lines.append(
-                    f"{index}. `{file_path}`"
-                )
+                lines.append(f"{index}. `{file_path}`")
 
             return "\n".join(lines)
 
@@ -106,10 +103,6 @@ class RAGPipeline:
         context: str,
         vector_results: list[dict],
     ) -> str:
-        """
-        Add deterministic Python code analysis to
-        the retrieved semantic evidence.
-        """
 
         analysis_parts = []
 
@@ -127,8 +120,8 @@ class RAGPipeline:
 
             analysis_parts.append(
                 f"""
-File: {result.get("file")}
-Entity: {result.get("entity_name")}
+File: {result.get('file')}
+Entity: {result.get('entity_name')}
 
 Deterministic Code Analysis:
 {chr(10).join(findings)}
@@ -136,14 +129,11 @@ Deterministic Code Analysis:
             )
 
         if analysis_parts:
-
             context += (
                 "\n\n===== DETERMINISTIC ANALYSIS =====\n"
             )
 
-            context += "\n".join(
-                analysis_parts
-            )
+            context += "\n".join(analysis_parts)
 
         return context
 
@@ -157,9 +147,9 @@ Deterministic Code Analysis:
 
         question_type = classify_query(question)
 
-        # ---------------------------------------------------------
-        # Deterministic repository metadata questions
-        # ---------------------------------------------------------
+        # --------------------------------------------------
+        # DETERMINISTIC REPOSITORY METADATA
+        # --------------------------------------------------
 
         if question_type != "semantic":
 
@@ -181,9 +171,9 @@ Deterministic Code Analysis:
 
             return answer
 
-        # ---------------------------------------------------------
-        # Semantic / hybrid RAG questions
-        # ---------------------------------------------------------
+        # --------------------------------------------------
+        # VALIDATE INPUT
+        # --------------------------------------------------
 
         if not repo_id:
             return (
@@ -191,15 +181,13 @@ Deterministic Code Analysis:
                 "repository questions."
             )
 
-        # ---------------------------------------------------------
-        # Hybrid retrieval
-        # ---------------------------------------------------------
+        # --------------------------------------------------
+        # HYBRID RETRIEVAL
+        # --------------------------------------------------
 
-        retrieval_results = (
-            self.hybrid_retriever.retrieve(
-                question=question,
-                repo_id=repo_id,
-            )
+        retrieval_results = self.hybrid_retriever.retrieve(
+            question=question,
+            repo_id=repo_id,
         )
 
         vector_results = retrieval_results.get(
@@ -207,17 +195,77 @@ Deterministic Code Analysis:
             [],
         )
 
-        # ---------------------------------------------------------
-        # Build combined evidence context
-        # ---------------------------------------------------------
-
-        context = build_context(
-            retrieval_results
+        graph_results = retrieval_results.get(
+            "graph_results",
+            [],
         )
 
-        # ---------------------------------------------------------
-        # Add deterministic code analysis
-        # ---------------------------------------------------------
+        # --------------------------------------------------
+        # EVIDENCE VERIFICATION
+        # --------------------------------------------------
+
+        if repo_path:
+            verifier = EvidenceVerifier(repo_path)
+
+            verification = verifier.verify_all(
+                vector_results
+            )
+
+            vector_results = verification[
+                "verified_evidence"
+            ]
+
+            self.last_verification = verification
+
+            verification_context = f"""
+===== EVIDENCE VERIFICATION =====
+
+Verified vector evidence: {verification['verified_count']}
+Rejected vector evidence: {verification['rejected_count']}
+
+Only verified vector evidence is included below.
+"""
+
+            if verification["rejected_evidence"]:
+                verification_context += "\nRejected evidence:\n"
+
+                for item in verification["rejected_evidence"]:
+                    verification_context += (
+                        f"- {item['file']}: {item['reason']}\n"
+                    )
+
+        else:
+            self.last_verification = {
+                "verified_count": 0,
+                "rejected_count": 0,
+                "verified_evidence": [],
+                "rejected_evidence": [],
+                "status": "unavailable",
+            }
+
+            verification_context = """
+===== EVIDENCE VERIFICATION =====
+
+Verification unavailable: repository path was not supplied.
+Vector evidence has not been independently verified.
+"""
+
+        # --------------------------------------------------
+        # BUILD FILTERED RETRIEVAL CONTEXT
+        # --------------------------------------------------
+
+        filtered_results = {
+            "vector_results": vector_results,
+            "graph_results": graph_results,
+        }
+
+        context = build_context(filtered_results)
+
+        context += "\n\n" + verification_context
+
+        # --------------------------------------------------
+        # DETERMINISTIC ANALYSIS
+        # --------------------------------------------------
 
         context = self._add_deterministic_analysis(
             context=context,
@@ -226,24 +274,21 @@ Deterministic Code Analysis:
 
         self.last_context = context
 
-        # ---------------------------------------------------------
-        # Build evidence-grounded prompt
-        # ---------------------------------------------------------
+        # --------------------------------------------------
+        # BUILD GROUNDED PROMPT
+        # --------------------------------------------------
 
         prompt = build_prompt(
             question=question,
             context=context,
         )
 
-        # ---------------------------------------------------------
-        # Generate final answer
-        # ---------------------------------------------------------
+        # --------------------------------------------------
+        # GENERATE ANSWER
+        # --------------------------------------------------
 
         return self.llm.generate(prompt)
 
     def close(self):
-        """
-        Close external resources.
-        """
-
+        """Close external resources."""
         self.hybrid_retriever.close()

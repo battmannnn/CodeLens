@@ -1,4 +1,9 @@
+
 import hashlib
+import json
+import subprocess
+
+from pathlib import Path
 
 from backend.ingestion.repository_loader import load_repository
 from backend.parser.chunk_builder import build_chunks
@@ -6,15 +11,17 @@ from backend.embeddings.chunk_embeddings import ChunkEmbeddingGenerator
 from backend.vectorstore.qdrant_store import CodeVectorStore
 
 
-def generate_point_id(
-    repo_id: str,
-    chunk,
-) -> int:
-    """
-    Generate a deterministic Qdrant point ID
-    based on repository and chunk location.
-    """
+STATE_FILE = Path.home() / ".codelens" / "index_state.json"
 
+SUPPORTED_EXTENSIONS = {
+    ".py", ".java", ".js", ".jsx",
+    ".ts", ".tsx", ".c", ".cpp",
+    ".cc", ".cxx",
+}
+
+
+def generate_point_id(repo_id: str, chunk) -> int:
+    """Generate a deterministic Qdrant point ID for a code chunk."""
     raw_id = (
         f"{repo_id}:"
         f"{chunk.file}:"
@@ -24,123 +31,279 @@ def generate_point_id(
         f"{chunk.end_line}"
     )
 
-    hash_value = hashlib.sha256(
-        raw_id.encode("utf-8")
-    ).hexdigest()
-
-    # Qdrant accepts unsigned integer IDs.
+    hash_value = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()
     return int(hash_value[:16], 16)
+
+
+def run_git(repo_path: str, *args: str) -> str:
+    """Execute a Git command inside the repository."""
+    result = subprocess.run(
+        ["git", "-C", repo_path, *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "Git command failed.")
+
+    return result.stdout.strip()
+
+
+def load_state() -> dict:
+    """Load previously saved indexing state."""
+    if not STATE_FILE.exists():
+        return {}
+
+    with STATE_FILE.open("r", encoding="utf-8") as file:
+        return json.load(file)
+
+
+def save_state(state: dict):
+    """Persist indexing state between executions."""
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+
+    with STATE_FILE.open("w", encoding="utf-8") as file:
+        json.dump(state, file, indent=4)
+
+
+def get_changed_files(repo_path: str, previous_commit: str):
+    """
+    Detect changed, added and deleted files since the previous indexing.
+
+    Includes:
+    - Committed changes
+    - Staged changes
+    - Unstaged changes
+    - Untracked files
+    """
+    changed = set()
+
+    if previous_commit:
+        try:
+            changed.update(
+                run_git(
+                    repo_path,
+                    "diff",
+                    "--name-only",
+                    previous_commit,
+                    "HEAD",
+                ).splitlines()
+            )
+        except RuntimeError:
+            return None
+
+    # Detect staged and unstaged changes.
+    changed.update(
+        run_git(
+            repo_path,
+            "diff",
+            "--name-only",
+            "HEAD",
+        ).splitlines()
+    )
+
+    # Detect untracked files.
+    changed.update(
+        run_git(
+            repo_path,
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+        ).splitlines()
+    )
+
+    return changed
 
 
 def index_repository(
     repo_path: str,
     repo_id: str,
+    incremental: bool = True,
 ):
     """
-    Index all supported source files in a repository.
+    Index a Git repository using full or incremental indexing.
 
-    Pipeline:
-    Repository → Files → Chunks → Embeddings → Qdrant
+    First execution:
+        Performs full repository indexing.
+
+    Subsequent executions:
+        Processes only changed or added source files.
+        Deletes vectors belonging to deleted or unsupported files.
+
+    Returns:
+        int: Number of newly stored chunks.
     """
 
-    print(f"\nIndexing repository: {repo_path}")
-    print(f"Repository ID: {repo_id}")
+    root = Path(repo_path).resolve()
 
-    # ---------------------------------------------------------
-    # 1. Load repository files
-    # ---------------------------------------------------------
+    if not root.exists() or not root.is_dir():
+        raise ValueError(f"Invalid repository path: {repo_path}")
 
-    files = load_repository(repo_path)
+    if not (root / ".git").exists():
+        raise ValueError("Path is not a Git repository.")
 
-    print(
-        f"Found {len(files)} supported files."
+    repo_path = str(root)
+
+    current_commit = run_git(
+        repo_path,
+        "rev-parse",
+        "HEAD",
     )
 
-    if not files:
-        print(
-            "No supported source files found."
-        )
-        return 0
+    state = load_state()
 
-    # ---------------------------------------------------------
-    # 2. Build code chunks
-    # ---------------------------------------------------------
+    previous = state.get(repo_id, {})
 
-    all_chunks = []
-
-    for file_path in files:
-
-        try:
-            chunks = build_chunks(
-                str(file_path)
-            )
-
-            all_chunks.extend(chunks)
-
-        except Exception as error:
-            print(
-                f"Skipping file: {file_path}"
-            )
-            print(
-                f"Reason: {error}"
-            )
-
-    print(
-        f"Created {len(all_chunks)} code chunks."
-    )
-
-    if not all_chunks:
-        print(
-            "No code chunks created."
-        )
-        return 0
-
-    # ---------------------------------------------------------
-    # 3. Generate embeddings
-    # ---------------------------------------------------------
-
-    embedding_generator = (
-        ChunkEmbeddingGenerator()
-    )
-
-    embedded_chunks = (
-        embedding_generator.generate(
-            all_chunks
-        )
-    )
-
-    print(
-        f"Generated "
-        f"{len(embedded_chunks)} embeddings."
-    )
-
-    # ---------------------------------------------------------
-    # 4. Initialize vector store
-    # ---------------------------------------------------------
+    previous_commit = previous.get("commit")
+    previous_path = previous.get("path")
 
     vector_store = CodeVectorStore()
 
-    # ---------------------------------------------------------
-    # 5. Remove previous vectors
-    # ---------------------------------------------------------
-
-    print(
-        f"Removing previous vectors for "
-        f"repository: {repo_id}"
+    full_index = (
+        not incremental
+        or not previous_commit
+        or previous_path != repo_path
     )
 
-    vector_store.delete_repository(
-        repo_id=repo_id
-    )
+    # --------------------------------------------------
+    # 1. DETECT FILES TO PROCESS AND DELETE
+    # --------------------------------------------------
 
-    # ---------------------------------------------------------
-    # 6. Store vectors
-    # ---------------------------------------------------------
+    if full_index:
+        print("\nStarting FULL repository indexing.")
+
+        files_to_process = load_repository(repo_path)
+        files_to_delete = []
+
+    else:
+        print("\nStarting INCREMENTAL repository indexing.")
+
+        changed_paths = get_changed_files(
+            repo_path,
+            previous_commit,
+        )
+
+        if changed_paths is None:
+            print("Previous Git history unavailable. Full indexing required.")
+
+            files_to_process = load_repository(repo_path)
+            files_to_delete = []
+            full_index = True
+
+        else:
+            files_to_process = []
+            files_to_delete = []
+
+            for relative_path in changed_paths:
+                absolute_path = root / relative_path
+
+                if absolute_path.is_file():
+                    if absolute_path.suffix in SUPPORTED_EXTENSIONS:
+                        files_to_process.append(absolute_path)
+                    else:
+                        # Remove previously indexed vectors if a file
+                        # was renamed to an unsupported extension.
+                        files_to_delete.append(str(absolute_path))
+
+                else:
+                    # File was deleted.
+                    files_to_delete.append(str(absolute_path))
+
+    print(f"Files to process: {len(files_to_process)}")
+    print(f"Files to delete: {len(files_to_delete)}")
+
+    # --------------------------------------------------
+    # 2. HANDLE NO-CHANGE CASE
+    # --------------------------------------------------
+
+    if not files_to_process and not files_to_delete:
+        print("No repository changes detected.")
+
+        save_state({
+            **state,
+            repo_id: {
+                "path": repo_path,
+                "commit": current_commit,
+            },
+        })
+
+        return vector_store.count_repository(repo_id)
+
+    # --------------------------------------------------
+    # 3. BUILD CHUNKS
+    # --------------------------------------------------
+
+    embedded_chunks = []
+    successfully_processed = []
+    errors = []
+
+    for file_path in files_to_process:
+        try:
+            chunks = build_chunks(str(file_path))
+
+            successfully_processed.append(str(file_path))
+
+            embedded_chunks.append({
+                "file": str(file_path),
+                "chunks": chunks,
+            })
+
+            print(f"Processed: {file_path}")
+
+        except Exception as error:
+            print(f"Failed: {file_path} - {error}")
+
+            errors.append({
+                "file": str(file_path),
+                "error": str(error),
+            })
+
+    # --------------------------------------------------
+    # 4. GENERATE EMBEDDINGS
+    # --------------------------------------------------
+
+    all_chunks = [
+        chunk
+        for item in embedded_chunks
+        for chunk in item["chunks"]
+    ]
+
+    generator = ChunkEmbeddingGenerator()
+
+    embedded_results = generator.generate(all_chunks)
+
+    # --------------------------------------------------
+    # 5. UPDATE QDRANT VECTORS
+    # --------------------------------------------------
+
+    if full_index:
+        print("Clearing previous repository vectors.")
+
+        vector_store.delete_repository(repo_id)
+
+    else:
+        # Remove old vectors for successfully processed files.
+        for file_path in successfully_processed:
+            vector_store.delete_file(
+                repo_id,
+                file_path,
+            )
+
+        # Remove vectors belonging to deleted/unsupported files.
+        for file_path in files_to_delete:
+            vector_store.delete_file(
+                repo_id,
+                file_path,
+            )
+
+    # --------------------------------------------------
+    # 6. STORE UPDATED VECTORS
+    # --------------------------------------------------
 
     stored_count = 0
 
-    for item in embedded_chunks:
-
+    for item in embedded_results:
         chunk = item["chunk"]
 
         payload = {
@@ -155,8 +318,8 @@ def index_repository(
         }
 
         point_id = generate_point_id(
-            repo_id=repo_id,
-            chunk=chunk,
+            repo_id,
+            chunk,
         )
 
         vector_store.add_vector(
@@ -167,13 +330,34 @@ def index_repository(
 
         stored_count += 1
 
-    print(
-        f"Stored {stored_count} vectors "
-        f"in Qdrant."
-    )
+    # --------------------------------------------------
+    # 7. SAVE STATE
+    # --------------------------------------------------
 
-    print(
-        "Repository indexing complete!\n"
-    )
+    if not errors:
+        save_state({
+            **state,
+            repo_id: {
+                "path": repo_path,
+                "commit": current_commit,
+            },
+        })
 
-    return stored_count
+    # --------------------------------------------------
+    # 8. SUMMARY
+    # --------------------------------------------------
+
+    summary = {
+        "mode": "full" if full_index else "incremental",
+        "processed": len(successfully_processed),
+        "deleted": len(files_to_delete),
+        "stored": stored_count,
+        "errors": errors,
+    }
+
+    print("\nIndexing complete.")
+    print(summary)
+
+    total_count = vector_store.count_repository(repo_id)
+    print(f"Total indexed chunks: {total_count}")
+    return total_count

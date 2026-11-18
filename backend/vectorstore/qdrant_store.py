@@ -19,7 +19,6 @@ class CodeVectorStore:
     ):
         self.collection_name = collection_name
         self.client = QdrantClient(path=".qdrant")
-
         self._create_collection(vector_size)
 
     def _create_collection(self, vector_size: int):
@@ -27,12 +26,10 @@ class CodeVectorStore:
         collections = self.client.get_collections().collections
 
         existing_names = [
-            collection.name
-            for collection in collections
+            collection.name for collection in collections
         ]
 
         if self.collection_name not in existing_names:
-
             self.client.create_collection(
                 collection_name=self.collection_name,
                 vectors_config=VectorParams(
@@ -42,10 +39,7 @@ class CodeVectorStore:
             )
 
     def delete_repository(self, repo_id: str):
-        """
-        Delete all vectors belonging to a repository.
-        Used before re-indexing the repository.
-        """
+        """Delete all vectors belonging to a repository."""
 
         self.client.delete(
             collection_name=self.collection_name,
@@ -54,21 +48,35 @@ class CodeVectorStore:
                     must=[
                         FieldCondition(
                             key="repo_id",
-                            match=MatchValue(
-                                value=repo_id
-                            ),
+                            match=MatchValue(value=repo_id),
                         )
                     ]
                 )
             ),
         )
 
-    def add_vector(
-        self,
-        vector,
-        payload,
-        point_id,
-    ):
+    def delete_file(self, repo_id: str, file_path: str):
+        """Delete vectors belonging to one repository file."""
+
+        self.client.delete(
+            collection_name=self.collection_name,
+            points_selector=FilterSelector(
+                filter=Filter(
+                    must=[
+                        FieldCondition(
+                            key="repo_id",
+                            match=MatchValue(value=repo_id),
+                        ),
+                        FieldCondition(
+                            key="file",
+                            match=MatchValue(value=file_path),
+                        ),
+                    ]
+                )
+            ),
+        )
+
+    def add_vector(self, vector, payload, point_id):
 
         self.client.upsert(
             collection_name=self.collection_name,
@@ -87,24 +95,16 @@ class CodeVectorStore:
         limit=5,
         repo_id=None,
     ):
-        """
-        Search for relevant code chunks.
-
-        If repo_id is provided, only chunks belonging
-        to that repository are searched.
-        """
+        """Search for relevant code chunks."""
 
         query_filter = None
 
         if repo_id:
-
             query_filter = Filter(
                 must=[
                     FieldCondition(
                         key="repo_id",
-                        match=MatchValue(
-                            value=repo_id
-                        ),
+                        match=MatchValue(value=repo_id),
                     )
                 ]
             )
@@ -117,3 +117,21 @@ class CodeVectorStore:
         )
 
         return results.points
+
+    def count_repository(self, repo_id: str) -> int:
+        """Return total indexed chunks for a repository."""
+
+        result = self.client.count(
+            collection_name=self.collection_name,
+            count_filter=Filter(
+                must=[
+                    FieldCondition(
+                        key="repo_id",
+                        match=MatchValue(value=repo_id),
+                    )
+                ]
+            ),
+            exact=True,
+        )
+
+        return result.count
